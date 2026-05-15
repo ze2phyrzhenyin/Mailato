@@ -1,0 +1,11 @@
+{
+  "to": ["recipient@example.com"],
+  "cc": [],
+  "bcc": [],
+  "reply_to": ["Sender <no-reply@example.com>"],
+  "subject": "文件发送",
+  "body_file": "body.txt",
+  "files": ["out/file-1.pdf", "out/file-2.pdf"],
+  "max_mb": 25,
+  "retries": 2
+}

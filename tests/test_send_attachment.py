@@ -1,0 +1,284 @@
+import base64
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from mailato import send_attachment  # noqa: E402
+
+
+class SendAttachmentTests(unittest.TestCase):
+    def test_parse_recipients_accepts_repeated_and_comma_separated_values(self):
+        self.assertEqual(
+            send_attachment.parse_recipients(
+                ["first@example.com, second@example.com", "third@example.com"]
+            ),
+            ["first@example.com", "second@example.com", "third@example.com"],
+        )
+
+    def test_parse_recipients_rejects_empty_values(self):
+        with self.assertRaises(send_attachment.ConfigError):
+            send_attachment.parse_recipients([" , "])
+
+    def test_validate_attachment_rejects_missing_file(self):
+        with self.assertRaises(send_attachment.ConfigError):
+            send_attachment.validate_attachment(Path("/tmp/does-not-exist"), 1024)
+
+    def test_validate_attachment_rejects_configured_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_bytes(b"hello")
+
+            with self.assertRaises(send_attachment.ConfigError):
+                send_attachment.validate_attachment(path, 4)
+
+    def test_validate_attachments_rejects_combined_encoded_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "first.txt"
+            second = Path(tmp) / "second.txt"
+            first.write_bytes(b"hello")
+            second.write_bytes(b"world")
+
+            with patch.object(send_attachment, "RESEND_ENCODED_LIMIT_BYTES", 12):
+                with self.assertRaises(send_attachment.ConfigError):
+                    send_attachment.validate_attachments([first, second], 1024)
+
+    def test_build_payload_uses_base64_content_for_multiple_attachments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "first.txt"
+            second = Path(tmp) / "second.txt"
+            first.write_bytes(b"hello")
+            second.write_bytes(b"world")
+
+            payload = send_attachment.build_payload(
+                mail_from="Sender <sender@example.com>",
+                to=["recipient@example.com"],
+                cc=["copy@example.com"],
+                bcc=["hidden@example.com"],
+                reply_to=["reply@example.com"],
+                subject="Subject",
+                body="Body",
+                attachment_paths=[first, second],
+            )
+
+        self.assertEqual(payload["from"], "Sender <sender@example.com>")
+        self.assertEqual(payload["to"], ["recipient@example.com"])
+        self.assertEqual(payload["cc"], ["copy@example.com"])
+        self.assertEqual(payload["bcc"], ["hidden@example.com"])
+        self.assertEqual(payload["reply_to"], ["reply@example.com"])
+        self.assertEqual(payload["subject"], "Subject")
+        self.assertEqual(payload["text"], "Body")
+        self.assertEqual(payload["attachments"][0]["filename"], "first.txt")
+        self.assertEqual(
+            payload["attachments"][0]["content"],
+            base64.b64encode(b"hello").decode("ascii"),
+        )
+        self.assertEqual(payload["attachments"][1]["filename"], "second.txt")
+        self.assertEqual(
+            payload["attachments"][1]["content"],
+            base64.b64encode(b"world").decode("ascii"),
+        )
+
+    def test_prepare_email_reads_manifest_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = root / "body.txt"
+            first = root / "first.txt"
+            second = root / "nested" / "second.txt"
+            manifest = root / "send.json"
+            second.parent.mkdir()
+            body.write_text("Body from file", encoding="utf-8")
+            first.write_bytes(b"hello")
+            second.write_bytes(b"world")
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "to": "recipient@example.com",
+                        "cc": ["copy@example.com"],
+                        "bcc": "hidden@example.com",
+                        "reply_to": "reply@example.com",
+                        "subject": "Manifest subject",
+                        "body_file": "body.txt",
+                        "files": ["first.txt", "nested/second.txt"],
+                        "max_mb": 1,
+                        "retries": 0,
+                        "log_file": "send-log.jsonl",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            args = send_attachment.parse_args(["--manifest", str(manifest)])
+            with patch.dict(
+                os.environ,
+                {"MAIL_FROM": "Sender <sender@example.com>"},
+                clear=True,
+            ):
+                email = send_attachment.prepare_email(args)
+
+        self.assertEqual(email.to, ["recipient@example.com"])
+        self.assertEqual(email.cc, ["copy@example.com"])
+        self.assertEqual(email.bcc, ["hidden@example.com"])
+        self.assertEqual(email.reply_to, ["reply@example.com"])
+        self.assertEqual(email.subject, "Manifest subject")
+        self.assertEqual(email.body, "Body from file")
+        self.assertEqual([path.name for path in email.attachment_paths], ["first.txt", "second.txt"])
+        self.assertEqual(email.retries, 0)
+        self.assertEqual(email.log_file.resolve(), (manifest.parent / "send-log.jsonl").resolve())
+
+    def test_main_without_yes_prints_preview_and_does_not_send(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "first.txt"
+            second = Path(tmp) / "second.txt"
+            first.write_bytes(b"hello")
+            second.write_bytes(b"world")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "RESEND_API_KEY": "re_test",
+                    "MAIL_FROM": "Sender <sender@example.com>",
+                },
+                clear=True,
+            ), patch.object(send_attachment, "post_email") as post_email:
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    status = send_attachment.main(
+                        [
+                            "--to",
+                            "recipient@example.com",
+                            "--subject",
+                            "Subject",
+                            "--body",
+                            "Body",
+                            "--file",
+                            str(first),
+                            "--file",
+                            str(second),
+                        ]
+                    )
+
+        self.assertEqual(status, 2)
+        post_email.assert_not_called()
+
+    def test_append_send_log_omits_body_and_bcc_addresses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_bytes(b"hello")
+            log_file = Path(tmp) / "send-log.jsonl"
+            email = send_attachment.PreparedEmail(
+                mail_from="Sender <sender@example.com>",
+                to=["recipient@example.com"],
+                cc=["copy@example.com"],
+                bcc=["hidden@example.com"],
+                reply_to=[],
+                subject="Subject",
+                body="Secret body",
+                attachment_paths=[path],
+                attachments=[(path, 5)],
+                max_bytes=1024,
+                endpoint="https://api.resend.com/emails",
+                retries=0,
+                log_file=log_file,
+                idempotency_key="key",
+            )
+
+            send_attachment.append_send_log(
+                log_file,
+                status="success",
+                email=email,
+                attempts=1,
+                email_id="email_123",
+            )
+
+            record = json.loads(log_file.read_text(encoding="utf-8"))
+
+        self.assertNotIn("body", record)
+        self.assertNotIn("hidden@example.com", json.dumps(record))
+        self.assertEqual(record["bcc_count"], 1)
+        self.assertEqual(record["attachments"], [{"filename": "attachment.txt", "size_bytes": 5}])
+
+    def test_send_with_retries_retries_transient_error(self):
+        calls = {"count": 0}
+
+        def fake_post_email(endpoint, api_key, payload, *, idempotency_key=None, timeout=30):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise send_attachment.NetworkSendError("temporary network failure")
+            return {"id": "email_123"}
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), patch.object(
+            send_attachment,
+            "post_email",
+            fake_post_email,
+        ), patch.object(
+            send_attachment.time,
+            "sleep",
+        ):
+            response, attempts = send_attachment.send_with_retries(
+                "https://api.resend.com/emails",
+                "re_test",
+                {"from": "Sender <sender@example.com>"},
+                retries=1,
+                idempotency_key="key",
+            )
+
+        self.assertEqual(response, {"id": "email_123"})
+        self.assertEqual(attempts, 2)
+        self.assertEqual(calls["count"], 2)
+
+    def test_post_email_sends_expected_headers_and_json(self):
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read(self):
+                return b'{"id":"email_123"}'
+
+        def fake_urlopen(request, timeout, context):
+            captured["timeout"] = timeout
+            captured["context"] = context
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return FakeResponse()
+
+        with patch.object(send_attachment, "urlopen", fake_urlopen):
+            response = send_attachment.post_email(
+                "https://api.resend.com/emails",
+                "re_test",
+                {"from": "Sender <sender@example.com>"},
+                idempotency_key="mailato-test",
+            )
+
+        self.assertEqual(response, {"id": "email_123"})
+        self.assertEqual(captured["url"], "https://api.resend.com/emails")
+        self.assertEqual(captured["timeout"], 30)
+        self.assertIsNotNone(captured["context"])
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer re_test")
+        self.assertEqual(captured["headers"]["Content-type"], "application/json")
+        self.assertEqual(captured["headers"]["Idempotency-key"], "mailato-test")
+        self.assertEqual(
+            captured["headers"]["User-agent"],
+            send_attachment.USER_AGENT,
+        )
+        self.assertEqual(captured["body"], {"from": "Sender <sender@example.com>"})
+
+
+if __name__ == "__main__":
+    unittest.main()

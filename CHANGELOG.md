@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to Mailato are documented here.
+
+This project follows semantic versioning while it is useful to do so. Until
+`1.0.0`, command-line flags and manifest fields may still change.
+
+## 0.2.0 - 2026-05-15
+
+- Added multi-attachment sending with per-file and total encoded-size checks.
+- Added JSON manifest support for automation.
+- Added `cc`, `bcc`, and `reply-to` address fields.
+- Added sanitized JSONL send logs.
+- Added retry handling for transient network, rate-limit, and server errors.
+- Added a global `mailato-send` command helper.
+- Added macOS Keychain setup helper for storing the Resend API key.
+- Added test-email helper script.
+
+## 0.1.0 - 2026-05-15
+
+- Added initial Resend API sender script.
+- Added environment-variable based configuration for `RESEND_API_KEY` and `MAIL_FROM`.
+- Added `--yes` send confirmation.

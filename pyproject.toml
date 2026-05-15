@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mailato"
+version = "0.2.0"
+description = "A small Resend-powered CLI for sending local attachments safely."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Zhaoyang SUI" },
+]
+keywords = ["email", "resend", "attachments", "cli", "automation", "codex"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Communications :: Email",
+  "Topic :: Utilities",
+]
+dependencies = [
+  "certifi>=2025.11.12",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ze2phyrzhenyin/Mailato"
+Repository = "https://github.com/ze2phyrzhenyin/Mailato"
+Issues = "https://github.com/ze2phyrzhenyin/Mailato/issues"
+
+[project.scripts]
+mailato-send = "mailato.send_attachment:main_entry"

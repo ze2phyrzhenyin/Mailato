@@ -13,6 +13,14 @@ send, and every real send requires an explicit `--yes`.
 - Support `to`, `cc`, `bcc`, and `reply-to`.
 - Read message bodies from UTF-8 files with `--body-file`.
 - Use JSON manifests for reliable automation.
+- Generate manifests with `mailato manifest create`.
+- Check configuration with `mailato doctor`.
+- Send a built-in test email with `mailato test`.
+- Read sanitized send history with `mailato logs`.
+- Attach globbed files or zip files/directories before sending.
+- Add checksums and attachment lists to previews, logs, and optionally the body.
+- Enforce local safety policies such as allowed recipient domains, allowed file
+  extensions, and maximum recipient count.
 - Log sanitized send metadata without body text, attachment contents, API keys,
   or Bcc addresses.
 - Retry transient network, rate-limit, and 5xx failures with the same Resend
@@ -20,7 +28,8 @@ send, and every real send requires an explicit `--yes`.
 
 ## Name
 
-The project name is **Mailato** and the CLI command is `mailato-send`.
+The project name is **Mailato**. The main CLI command is `mailato`; the
+compatibility send shortcut is `mailato-send`.
 
 ## Requirements
 
@@ -42,6 +51,7 @@ python3 -m pip install -e .
 Then verify:
 
 ```sh
+mailato --help
 mailato-send --help
 ```
 
@@ -70,12 +80,20 @@ source ~/.zshrc
 
 Do not commit `.env` files, API keys, real message bodies, or send logs.
 
+Create a non-secret config file:
+
+```sh
+mailato init --mail-from "Sender <no-reply@example.com>" --force
+```
+
+See [examples/config.example.json](examples/config.example.json).
+
 ## Send Attachments
 
 Preview first:
 
 ```sh
-mailato-send \
+mailato send \
   --to recipient@example.com \
   --subject "Paper files" \
   --body-file ./body.txt \
@@ -86,7 +104,7 @@ mailato-send \
 Send only after the preview is correct:
 
 ```sh
-mailato-send \
+mailato send \
   --to recipient@example.com \
   --subject "Paper files" \
   --body-file ./body.txt \
@@ -98,7 +116,7 @@ mailato-send \
 Supported address fields:
 
 ```sh
-mailato-send \
+mailato send \
   --to recipient@example.com \
   --cc copy@example.com \
   --bcc hidden@example.com \
@@ -108,6 +126,28 @@ mailato-send \
   --file ./file-1.pdf \
   --file ./file-2.pdf \
   --yes
+```
+
+`mailato-send` accepts the same send options:
+
+```sh
+mailato-send --to recipient@example.com --subject "Files" --body-file ./body.txt --file ./out/report.pdf
+```
+
+## Check and Test
+
+Check local configuration:
+
+```sh
+mailato doctor
+mailato doctor --json
+```
+
+Preview or send a small test email:
+
+```sh
+mailato test --to you@example.com
+mailato test --to you@example.com --yes
 ```
 
 ## Manifest Automation
@@ -133,11 +173,74 @@ file's directory.
 Preview and send:
 
 ```sh
-mailato-send --manifest ./send.json
-mailato-send --manifest ./send.json --yes
+mailato send --manifest ./send.json
+mailato send --manifest ./send.json --yes
 ```
 
 See [examples/send-manifest.example.json](examples/send-manifest.example.json).
+
+Generate a manifest:
+
+```sh
+mailato manifest create \
+  --to recipient@example.com \
+  --subject "File delivery" \
+  --body-file body.txt \
+  --file out/file-1.pdf \
+  --file out/file-2.pdf \
+  --output send.json
+```
+
+## Structured Output
+
+Agent workflows can request machine-readable previews and send results:
+
+```sh
+mailato send --manifest ./send.json --dry-run-json
+mailato send --manifest ./send.json --json --yes
+```
+
+`--dry-run-json` exits successfully without requiring `RESEND_API_KEY`.
+
+## Zips, Globs, And Checksums
+
+Attach globbed files:
+
+```sh
+mailato send --to recipient@example.com --subject "PDFs" --body-file body.txt --file "out/*.pdf"
+```
+
+Zip files or directories before attaching:
+
+```sh
+mailato send \
+  --to recipient@example.com \
+  --subject "Results" \
+  --body-file body.txt \
+  --zip ./out \
+  --zip-name results.zip
+```
+
+Add checksums and append an attachment list to the outgoing body:
+
+```sh
+mailato send \
+  --manifest ./send.json \
+  --checksum \
+  --append-attachment-list
+```
+
+## Local Policies
+
+Restrict a send to known recipient domains and file extensions:
+
+```sh
+mailato send \
+  --manifest ./send.json \
+  --allow-domain example.com \
+  --allow-extension pdf \
+  --max-recipients 3
+```
 
 ## Logs
 
@@ -154,7 +257,14 @@ attachment contents, or Bcc addresses.
 Disable logging:
 
 ```sh
-mailato-send --manifest ./send.json --no-log --yes
+mailato send --manifest ./send.json --no-log --yes
+```
+
+Read logs:
+
+```sh
+mailato logs list
+mailato logs show <email-id-or-audit-id>
 ```
 
 ## Test Email
@@ -194,7 +304,7 @@ Do not ask for or print RESEND_API_KEY.
 Use this command after verifying both files exist:
 
 source ~/.zshrc
-mailato-send \
+mailato send \
   --to recipient@example.com \
   --subject "Email subject" \
   --body-file "/absolute/path/to/body.txt" \
@@ -212,15 +322,14 @@ non-sensitive command and error message.
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -e ".[dev]"
-python3 -m py_compile mailato/send_attachment.py scripts/send_attachment.py
-python3 -m unittest discover -s tests
-```
-
-Shell script checks:
-
-```sh
 ./scripts/check.sh
 ```
+
+Additional guides:
+
+- [Agent prompts](docs/agent-prompts.md)
+- [GitHub Actions](docs/github-actions.md)
+- [Roadmap](docs/roadmap.md)
 
 ## License
 

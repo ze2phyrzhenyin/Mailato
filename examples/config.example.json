@@ -1,0 +1,12 @@
+{
+  "provider": "resend",
+  "mail_from": "Sender <no-reply@example.com>",
+  "log_file": "~/.mailato/send-log.jsonl",
+  "max_mb": 25,
+  "retries": 2,
+  "allowed_domains": ["example.com"],
+  "allowed_extensions": ["pdf", "docx", "zip"],
+  "max_recipients": 3,
+  "checksum": true,
+  "append_attachment_list": false
+}

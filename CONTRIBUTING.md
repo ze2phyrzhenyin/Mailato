@@ -17,16 +17,7 @@ python3 -m pip install -e ".[dev]"
 Run these before opening a pull request:
 
 ```sh
-python3 -m py_compile mailato/send_attachment.py scripts/send_attachment.py
-python3 -m unittest discover -s tests
-```
-
-If you touch shell scripts, also run:
-
-```sh
-zsh -n scripts/setup_resend_env.sh
-zsh -n scripts/install_mailato_command.sh
-zsh -n scripts/send_test_email.sh
+./scripts/check.sh
 ```
 
 ## Pull Request Guidelines

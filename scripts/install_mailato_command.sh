@@ -4,12 +4,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 COMMAND_PATH="${BIN_DIR}/mailato-send"
+MAIN_COMMAND_PATH="${BIN_DIR}/mailato"
 ZSHRC="${HOME}/.zshrc"
 START_MARKER="# >>> mailato path >>>"
 END_MARKER="# <<< mailato path <<<"
 
 mkdir -p "${BIN_DIR}"
 ln -sf "${ROOT}/scripts/send_attachment.py" "${COMMAND_PATH}"
+ln -sf "${ROOT}/scripts/mailato.py" "${MAIN_COMMAND_PATH}"
 
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   tmp_file="$(mktemp)"
@@ -31,8 +33,10 @@ ${END_MARKER}"
 fi
 
 print "Installed: ${COMMAND_PATH}"
+print "Installed Python console command: ${MAIN_COMMAND_PATH}"
 print "Open a new Terminal, or run:"
 print "  source ~/.zshrc"
 print ""
 print "Then use from any directory:"
+print "  mailato --help"
 print "  mailato-send --help"

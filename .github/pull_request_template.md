@@ -4,9 +4,7 @@
 
 ## Checks
 
-- [ ] `python3 -m py_compile mailato/send_attachment.py scripts/send_attachment.py`
-- [ ] `python3 -m unittest discover -s tests`
-- [ ] Shell scripts checked with `zsh -n` if changed
+- [ ] `./scripts/check.sh`
 
 ## Security
 

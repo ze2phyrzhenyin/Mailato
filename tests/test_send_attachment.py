@@ -135,6 +135,100 @@ class SendAttachmentTests(unittest.TestCase):
         self.assertEqual(email.retries, 0)
         self.assertEqual(email.log_file.resolve(), (manifest.parent / "send-log.jsonl").resolve())
 
+    def test_prepare_email_expands_globs_and_computes_checksums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "first.txt"
+            second = root / "second.txt"
+            first.write_bytes(b"hello")
+            second.write_bytes(b"world")
+
+            args = send_attachment.parse_args(
+                [
+                    "--to",
+                    "recipient@example.com",
+                    "--subject",
+                    "Subject",
+                    "--body",
+                    "Body",
+                    "--file",
+                    str(root / "*.txt"),
+                    "--checksum",
+                    "--allow-extension",
+                    ".txt",
+                    "--allow-domain",
+                    "example.com",
+                ]
+            )
+            with patch.dict(
+                os.environ,
+                {"MAIL_FROM": "Sender <sender@example.com>"},
+                clear=True,
+            ):
+                email = send_attachment.prepare_email(args)
+
+        self.assertEqual([path.name for path in email.attachment_paths], ["first.txt", "second.txt"])
+        self.assertEqual(len(email.checksums), 2)
+
+    def test_prepare_email_rejects_disallowed_recipient_domain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_bytes(b"hello")
+            args = send_attachment.parse_args(
+                [
+                    "--to",
+                    "recipient@blocked.example",
+                    "--subject",
+                    "Subject",
+                    "--body",
+                    "Body",
+                    "--file",
+                    str(path),
+                    "--allow-domain",
+                    "example.com",
+                ]
+            )
+
+            with patch.dict(
+                os.environ,
+                {"MAIL_FROM": "Sender <sender@example.com>"},
+                clear=True,
+            ), self.assertRaises(send_attachment.ConfigError):
+                send_attachment.prepare_email(args)
+
+    def test_prepare_email_can_zip_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "out"
+            source.mkdir()
+            (source / "result.txt").write_text("hello", encoding="utf-8")
+            args = send_attachment.parse_args(
+                [
+                    "--to",
+                    "recipient@example.com",
+                    "--subject",
+                    "Subject",
+                    "--body",
+                    "Body",
+                    "--zip",
+                    str(source),
+                    "--zip-name",
+                    "results.zip",
+                ]
+            )
+            with patch.dict(
+                os.environ,
+                {"MAIL_FROM": "Sender <sender@example.com>"},
+                clear=True,
+            ):
+                email = send_attachment.prepare_email(args)
+
+            try:
+                self.assertEqual(email.attachment_paths[0].name, "results.zip")
+                self.assertTrue(email.attachment_paths[0].is_file())
+            finally:
+                send_attachment.cleanup_prepared_email(email)
+
     def test_main_without_yes_prints_preview_and_does_not_send(self):
         with tempfile.TemporaryDirectory() as tmp:
             first = Path(tmp) / "first.txt"
@@ -170,12 +264,44 @@ class SendAttachmentTests(unittest.TestCase):
         self.assertEqual(status, 2)
         post_email.assert_not_called()
 
+    def test_main_dry_run_json_returns_success_without_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_bytes(b"hello")
+
+            with patch.dict(
+                os.environ,
+                {"MAIL_FROM": "Sender <sender@example.com>"},
+                clear=True,
+            ):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    status = send_attachment.main(
+                        [
+                            "--to",
+                            "recipient@example.com",
+                            "--subject",
+                            "Subject",
+                            "--body",
+                            "Body",
+                            "--file",
+                            str(path),
+                            "--dry-run-json",
+                        ]
+                    )
+
+        self.assertEqual(status, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["status"], "preview")
+        self.assertEqual(payload["bcc_count"], 0)
+
     def test_append_send_log_omits_body_and_bcc_addresses(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "attachment.txt"
             path.write_bytes(b"hello")
             log_file = Path(tmp) / "send-log.jsonl"
             email = send_attachment.PreparedEmail(
+                provider="resend",
                 mail_from="Sender <sender@example.com>",
                 to=["recipient@example.com"],
                 cc=["copy@example.com"],
@@ -190,6 +316,11 @@ class SendAttachmentTests(unittest.TestCase):
                 retries=0,
                 log_file=log_file,
                 idempotency_key="key",
+                audit_id="audit-1",
+                checksum=True,
+                append_attachment_list=True,
+                checksums={str(path): "abc123"},
+                cleanup_dirs=[],
             )
 
             send_attachment.append_send_log(
@@ -205,7 +336,11 @@ class SendAttachmentTests(unittest.TestCase):
         self.assertNotIn("body", record)
         self.assertNotIn("hidden@example.com", json.dumps(record))
         self.assertEqual(record["bcc_count"], 1)
-        self.assertEqual(record["attachments"], [{"filename": "attachment.txt", "size_bytes": 5}])
+        self.assertEqual(
+            record["attachments"],
+            [{"filename": "attachment.txt", "size_bytes": 5, "sha256": "abc123"}],
+        )
+        self.assertEqual(record["audit_id"], "audit-1")
 
     def test_send_with_retries_retries_transient_error(self):
         calls = {"count": 0}

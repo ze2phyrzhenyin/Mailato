@@ -4,26 +4,34 @@ from __future__ import annotations
 
 import argparse
 import base64
+import glob
+import hashlib
 import json
 import os
+import shutil
 import ssl
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 DEFAULT_MAX_ATTACHMENT_MIB = 25
 RESEND_ENCODED_LIMIT_BYTES = 40 * 1024 * 1024
 DEFAULT_RESEND_ENDPOINT = "https://api.resend.com/emails"
 DEFAULT_RETRIES = 2
+DEFAULT_PROVIDER = "resend"
+DEFAULT_CONFIG_FILE = Path.home() / ".mailato" / "config.json"
 DEFAULT_LOG_FILE = Path.home() / ".mailato" / "send-log.jsonl"
-USER_AGENT = "mailato/0.2"
+USER_AGENT = "mailato/0.3"
 
 
 class ConfigError(ValueError):
@@ -83,6 +91,7 @@ class ResendAPIError(SendError):
 
 @dataclass(frozen=True)
 class PreparedEmail:
+    provider: str
     mail_from: str
     to: list[str]
     cc: list[str]
@@ -97,6 +106,11 @@ class PreparedEmail:
     retries: int
     log_file: Path | None
     idempotency_key: str
+    audit_id: str | None
+    checksum: bool
+    append_attachment_list: bool
+    checksums: dict[str, str]
+    cleanup_dirs: list[Path]
 
 
 def parse_address_list(
@@ -177,6 +191,33 @@ def validate_attachments(paths: list[Path], max_bytes: int) -> list[tuple[Path, 
     return attachments
 
 
+def load_json_file(path: Path, *, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise ConfigError(f"{label} does not exist: {path}")
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{label} is not valid JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ConfigError(f"{label} must be a JSON object.")
+
+    return data
+
+
+def load_config(path: Path | None, *, disabled: bool = False) -> dict[str, Any]:
+    if disabled:
+        return {}
+
+    config_path = path or DEFAULT_CONFIG_FILE
+    config_path = config_path.expanduser()
+    if not config_path.exists():
+        return {}
+
+    return load_json_file(config_path, label="Config")
+
+
 def read_body_from_source(body: str | None, body_file: Path | None) -> str:
     if body is not None and body_file is not None:
         raise ConfigError("Provide either body or body_file, not both.")
@@ -190,6 +231,29 @@ def read_body_from_source(body: str | None, body_file: Path | None) -> str:
         raise ConfigError("Provide --body, --body-file, or manifest body/body_file.")
 
     return body
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def render_body(email: PreparedEmail) -> str:
+    if not email.append_attachment_list and not email.checksum:
+        return email.body
+
+    lines = ["", "Attachments:"]
+    for attachment_path, attachment_size in email.attachments:
+        line = f"- {attachment_path.name} ({format_bytes(attachment_size)})"
+        checksum = email.checksums.get(str(attachment_path))
+        if checksum:
+            line = f"{line}, sha256: {checksum}"
+        lines.append(line)
+
+    return email.body.rstrip() + "\n" + "\n".join(lines) + "\n"
 
 
 def build_payload(
@@ -386,6 +450,46 @@ def format_bytes(size: int) -> str:
     return f"{value:.1f} {unit}"
 
 
+def attachment_records(email: PreparedEmail) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for path, size in email.attachments:
+        record: dict[str, Any] = {
+            "path": str(path),
+            "filename": path.name,
+            "size_bytes": size,
+        }
+        checksum = email.checksums.get(str(path))
+        if checksum:
+            record["sha256"] = checksum
+        records.append(record)
+    return records
+
+
+def preview_dict(email: PreparedEmail) -> dict[str, Any]:
+    total_size = sum(size for _, size in email.attachments)
+    total_b64_size = sum(encoded_size(size) for _, size in email.attachments)
+    return {
+        "status": "preview",
+        "provider": email.provider,
+        "from": email.mail_from,
+        "to": email.to,
+        "cc": email.cc,
+        "bcc_count": len(email.bcc),
+        "reply_to": email.reply_to,
+        "subject": email.subject,
+        "attachments": attachment_records(email),
+        "total_raw_size_bytes": total_size,
+        "approx_base64_size_bytes": total_b64_size,
+        "per_file_raw_limit_bytes": email.max_bytes,
+        "audit_id": email.audit_id,
+        "body": "hidden",
+    }
+
+
+def print_json(data: dict[str, Any]) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+
+
 def print_preview(email: PreparedEmail) -> None:
     print("Ready to send via Resend:")
     print(f"  From: {email.mail_from}")
@@ -393,13 +497,17 @@ def print_preview(email: PreparedEmail) -> None:
     if email.cc:
         print(f"  Cc: {', '.join(email.cc)}")
     if email.bcc:
-        print(f"  Bcc: {', '.join(email.bcc)}")
+        print(f"  Bcc: {len(email.bcc)} address(es) hidden")
     if email.reply_to:
         print(f"  Reply-To: {', '.join(email.reply_to)}")
     print(f"  Subject: {email.subject}")
+    if email.audit_id:
+        print(f"  Audit ID: {email.audit_id}")
     print("  Attachments:")
     for attachment_path, attachment_size in email.attachments:
-        print(f"    - {attachment_path} ({format_bytes(attachment_size)})")
+        checksum = email.checksums.get(str(attachment_path))
+        suffix = f", sha256: {checksum}" if checksum else ""
+        print(f"    - {attachment_path} ({format_bytes(attachment_size)}{suffix})")
     total_size = sum(size for _, size in email.attachments)
     total_b64_size = sum(encoded_size(size) for _, size in email.attachments)
     print(f"  Total raw attachment size: {format_bytes(total_size)}")
@@ -432,11 +540,16 @@ def append_send_log(
         "reply_to": email.reply_to,
         "subject": email.subject,
         "attachments": [
-            {"filename": path.name, "size_bytes": size}
-            for path, size in email.attachments
+            {
+                key: value
+                for key, value in record.items()
+                if key in {"filename", "size_bytes", "sha256"}
+            }
+            for record in attachment_records(email)
         ],
         "attempts": attempts,
         "email_id": email_id,
+        "audit_id": email.audit_id,
         "error": error,
     }
     with log_file.open("a", encoding="utf-8") as handle:
@@ -444,18 +557,7 @@ def append_send_log(
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        raise ConfigError(f"Manifest does not exist: {path}")
-
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"Manifest is not valid JSON: {exc}") from exc
-
-    if not isinstance(data, dict):
-        raise ConfigError("Manifest must be a JSON object.")
-
-    return data
+    return load_json_file(path, label="Manifest")
 
 
 def manifest_list(value: Any, *, field_name: str) -> list[str] | None:
@@ -487,13 +589,38 @@ def manifest_number(value: Any, *, field_name: str) -> float | None:
     return float(value)
 
 
-def resolve_paths(values: list[str], *, base_dir: Path) -> list[Path]:
-    paths = []
+def manifest_bool(value: Any, *, field_name: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ConfigError(f"Manifest field {field_name!r} must be a boolean.")
+    return value
+
+
+def first_present(*values: Any, default: Any = None) -> Any:
     for value in values:
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            path = base_dir / path
-        paths.append(path.resolve())
+        if value is not None:
+            return value
+    return default
+
+
+def resolve_paths(values: list[str], *, base_dir: Path, expand_globs: bool = True) -> list[Path]:
+    paths: list[Path] = []
+    for value in values:
+        expanded_value = os.path.expanduser(value)
+        has_magic = glob.has_magic(expanded_value)
+        if has_magic and expand_globs:
+            pattern_path = Path(expanded_value)
+            pattern = str(pattern_path if pattern_path.is_absolute() else base_dir / expanded_value)
+            matches = sorted(glob.glob(pattern, recursive=True))
+            if not matches:
+                raise ConfigError(f"File pattern did not match anything: {value}")
+            paths.extend(Path(match).resolve() for match in matches)
+        else:
+            path = Path(expanded_value)
+            if not path.is_absolute():
+                path = base_dir / path
+            paths.append(path.resolve())
     return paths
 
 
@@ -507,25 +634,122 @@ def optional_path(value: str | None, *, base_dir: Path) -> Path | None:
 
 
 def choose(cli_value: Any, manifest_value: Any, default: Any = None) -> Any:
-    return cli_value if cli_value is not None else manifest_value if manifest_value is not None else default
+    return first_present(cli_value, manifest_value, default=default)
+
+
+def normalize_extensions(values: list[str]) -> set[str]:
+    extensions = set()
+    for value in values:
+        value = value.strip().lower()
+        if not value:
+            continue
+        if not value.startswith("."):
+            value = "." + value
+        extensions.add(value)
+    return extensions
+
+
+def email_domain(address: str) -> str:
+    _, parsed = parseaddr(address)
+    if "@" not in parsed:
+        raise ConfigError(f"Invalid email address: {address}")
+    return parsed.rsplit("@", 1)[1].lower()
+
+
+def enforce_policies(
+    *,
+    to: list[str],
+    cc: list[str],
+    bcc: list[str],
+    attachments: list[tuple[Path, int]],
+    allowed_domains: list[str],
+    allowed_extensions: list[str],
+    max_recipients: int | None,
+) -> None:
+    recipients = to + cc + bcc
+    if max_recipients is not None and len(recipients) > max_recipients:
+        raise ConfigError(
+            f"Recipient count is {len(recipients)}, over configured max_recipients={max_recipients}."
+        )
+
+    domains = {domain.lower().lstrip("@") for domain in allowed_domains if domain.strip()}
+    if domains:
+        for recipient in recipients:
+            domain = email_domain(recipient)
+            if domain not in domains:
+                raise ConfigError(
+                    f"Recipient domain {domain!r} is not allowed. Allowed domains: {', '.join(sorted(domains))}."
+                )
+
+    extensions = normalize_extensions(allowed_extensions)
+    if extensions:
+        for path, _ in attachments:
+            if path.suffix.lower() not in extensions:
+                raise ConfigError(
+                    f"Attachment extension {path.suffix or '<none>'!r} is not allowed for {path.name}."
+                )
+
+
+def create_zip_attachment(sources: list[Path], *, zip_name: str | None) -> tuple[Path, Path]:
+    if not sources:
+        raise ConfigError("At least one --zip source is required.")
+
+    if zip_name is None:
+        zip_name = sources[0].stem + ".zip" if len(sources) == 1 else "mailato-attachments.zip"
+    if not zip_name.endswith(".zip"):
+        zip_name += ".zip"
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="mailato-zip-"))
+    zip_path = temp_dir / zip_name
+    with ZipFile(zip_path, "w", compression=ZIP_DEFLATED) as archive:
+        for source in sources:
+            if not source.exists():
+                raise ConfigError(f"Zip source does not exist: {source}")
+            if source.is_file():
+                archive.write(source, arcname=source.name)
+            elif source.is_dir():
+                files = sorted(path for path in source.rglob("*") if path.is_file())
+                if not files:
+                    raise ConfigError(f"Zip source directory is empty: {source}")
+                for file_path in files:
+                    archive.write(file_path, arcname=str(Path(source.name) / file_path.relative_to(source)))
+            else:
+                raise ConfigError(f"Zip source is not a file or directory: {source}")
+
+    return zip_path.resolve(), temp_dir
+
+
+def cleanup_prepared_email(email: PreparedEmail) -> None:
+    for cleanup_dir in email.cleanup_dirs:
+        shutil.rmtree(cleanup_dir, ignore_errors=True)
 
 
 def prepare_email(args: argparse.Namespace) -> PreparedEmail:
     manifest_path = Path(args.manifest).expanduser().resolve() if args.manifest else None
     manifest = load_manifest(manifest_path) if manifest_path else {}
     manifest_base = manifest_path.parent if manifest_path else Path.cwd()
+    config_path = Path(args.config).expanduser().resolve() if args.config else None
+    config = load_config(config_path, disabled=args.no_config)
 
     cli_base = Path.cwd()
-    to_values = choose(args.to, manifest_list(manifest.get("to"), field_name="to"))
-    cc_values = choose(args.cc, manifest_list(manifest.get("cc"), field_name="cc"), [])
-    bcc_values = choose(args.bcc, manifest_list(manifest.get("bcc"), field_name="bcc"), [])
-    reply_to_values = choose(
+    to_values = first_present(
+        args.to,
+        manifest_list(manifest.get("to"), field_name="to"),
+        manifest_list(config.get("default_to"), field_name="default_to"),
+    )
+    cc_values = first_present(args.cc, manifest_list(manifest.get("cc"), field_name="cc"), [])
+    bcc_values = first_present(args.bcc, manifest_list(manifest.get("bcc"), field_name="bcc"), [])
+    reply_to_values = first_present(
         args.reply_to,
         manifest_list(manifest.get("reply_to"), field_name="reply_to"),
-        [],
+        manifest_list(config.get("reply_to"), field_name="reply_to"),
+        default=[],
     )
 
-    subject = choose(args.subject, manifest_string(manifest.get("subject"), field_name="subject"))
+    subject = first_present(
+        args.subject,
+        manifest_string(manifest.get("subject"), field_name="subject"),
+    )
     if not subject:
         raise ConfigError("Provide --subject or manifest subject.")
 
@@ -539,39 +763,70 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         body_file_value = manifest_string(manifest.get("body_file"), field_name="body_file")
         body_file = optional_path(body_file_value, base_dir=manifest_base)
 
-    file_values = choose(
+    file_values = first_present(
         args.file,
         manifest_list(
             manifest.get("files", manifest.get("file")),
             field_name="files",
         ),
+        default=[],
     )
-    if not file_values:
-        raise ConfigError("Provide at least one --file or manifest files entry.")
 
     file_base = cli_base if args.file is not None else manifest_base
     attachment_paths = resolve_paths(file_values, base_dir=file_base)
 
-    max_mb = choose(
+    cleanup_dirs: list[Path] = []
+    zip_values = first_present(
+        args.zip,
+        manifest_list(manifest.get("zip"), field_name="zip"),
+        default=[],
+    )
+    if zip_values:
+        zip_base = cli_base if args.zip is not None else manifest_base
+        zip_sources = resolve_paths(zip_values, base_dir=zip_base)
+        zip_name = first_present(
+            args.zip_name,
+            manifest_string(manifest.get("zip_name"), field_name="zip_name"),
+        )
+        zip_path, cleanup_dir = create_zip_attachment(zip_sources, zip_name=zip_name)
+        attachment_paths.append(zip_path)
+        cleanup_dirs.append(cleanup_dir)
+
+    if not attachment_paths:
+        raise ConfigError("Provide at least one --file, --zip, or manifest files/zip entry.")
+
+    max_mb = first_present(
         args.max_mb,
         manifest_number(manifest.get("max_mb"), field_name="max_mb"),
-        DEFAULT_MAX_ATTACHMENT_MIB,
+        manifest_number(config.get("max_mb"), field_name="max_mb"),
+        default=DEFAULT_MAX_ATTACHMENT_MIB,
     )
     if max_mb <= 0:
         raise ConfigError("--max-mb / manifest max_mb must be greater than 0.")
 
-    retries = choose(
+    retries = first_present(
         args.retries,
         manifest_number(manifest.get("retries"), field_name="retries"),
-        DEFAULT_RETRIES,
+        manifest_number(config.get("retries"), field_name="retries"),
+        default=DEFAULT_RETRIES,
     )
     retries = int(retries)
     if retries < 0:
         raise ConfigError("--retries / manifest retries cannot be negative.")
 
-    endpoint = choose(
+    provider = first_present(
+        args.provider,
+        manifest_string(manifest.get("provider"), field_name="provider"),
+        manifest_string(config.get("provider"), field_name="provider"),
+        default=DEFAULT_PROVIDER,
+    )
+    if provider != DEFAULT_PROVIDER:
+        raise ConfigError("Only the resend provider is implemented in this release.")
+
+    endpoint = first_present(
         args.endpoint,
         manifest_string(manifest.get("endpoint"), field_name="endpoint"),
+        manifest_string(config.get("endpoint"), field_name="endpoint"),
         os.environ.get("RESEND_ENDPOINT", DEFAULT_RESEND_ENDPOINT),
     )
 
@@ -586,22 +841,81 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
             log_file = (
                 optional_path(manifest_log_file, base_dir=manifest_base)
                 if manifest_log_file is not None
-                else DEFAULT_LOG_FILE
+                else Path(
+                    first_present(
+                        manifest_string(config.get("log_file"), field_name="log_file"),
+                        default=str(DEFAULT_LOG_FILE),
+                    )
+                ).expanduser()
             )
 
-    mail_from = os.environ.get("MAIL_FROM")
+    mail_from = first_present(
+        os.environ.get("MAIL_FROM"),
+        manifest_string(config.get("mail_from"), field_name="mail_from"),
+    )
     if not mail_from:
         raise ConfigError("MAIL_FROM is not set.")
 
     max_bytes = int(float(max_mb) * 1024 * 1024)
     attachments = validate_attachments(attachment_paths, max_bytes)
+    to = parse_address_list(to_values, field_name="to", required=True, max_count=50)
+    cc = parse_address_list(cc_values, field_name="cc")
+    bcc = parse_address_list(bcc_values, field_name="bcc")
+    reply_to = parse_address_list(reply_to_values, field_name="reply-to")
+
+    allowed_domains = first_present(
+        args.allow_domain,
+        manifest_list(manifest.get("allowed_domains"), field_name="allowed_domains"),
+        manifest_list(config.get("allowed_domains"), field_name="allowed_domains"),
+        default=[],
+    )
+    allowed_extensions = first_present(
+        args.allow_extension,
+        manifest_list(manifest.get("allowed_extensions"), field_name="allowed_extensions"),
+        manifest_list(config.get("allowed_extensions"), field_name="allowed_extensions"),
+        default=[],
+    )
+    max_recipients_value = first_present(
+        args.max_recipients,
+        manifest_number(manifest.get("max_recipients"), field_name="max_recipients"),
+        manifest_number(config.get("max_recipients"), field_name="max_recipients"),
+    )
+    max_recipients = int(max_recipients_value) if max_recipients_value is not None else None
+    enforce_policies(
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        attachments=attachments,
+        allowed_domains=allowed_domains,
+        allowed_extensions=allowed_extensions,
+        max_recipients=max_recipients,
+    )
+
+    checksum = bool(
+        first_present(
+            True if args.checksum else None,
+            manifest_bool(manifest.get("checksum"), field_name="checksum"),
+            manifest_bool(config.get("checksum"), field_name="checksum"),
+            default=False,
+        )
+    )
+    append_attachment_list = bool(
+        first_present(
+            True if args.append_attachment_list else None,
+            manifest_bool(manifest.get("append_attachment_list"), field_name="append_attachment_list"),
+            manifest_bool(config.get("append_attachment_list"), field_name="append_attachment_list"),
+            default=False,
+        )
+    )
+    checksums = {str(path): sha256_file(path) for path, _ in attachments} if checksum else {}
 
     return PreparedEmail(
+        provider=provider,
         mail_from=mail_from,
-        to=parse_address_list(to_values, field_name="to", required=True, max_count=50),
-        cc=parse_address_list(cc_values, field_name="cc"),
-        bcc=parse_address_list(bcc_values, field_name="bcc"),
-        reply_to=parse_address_list(reply_to_values, field_name="reply-to"),
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        reply_to=reply_to,
         subject=subject,
         body=read_body_from_source(body_source, body_file),
         attachment_paths=attachment_paths,
@@ -611,6 +925,14 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         retries=retries,
         log_file=log_file,
         idempotency_key=args.idempotency_key or f"mailato-{uuid.uuid4()}",
+        audit_id=first_present(
+            args.audit_id,
+            manifest_string(manifest.get("audit_id"), field_name="audit_id"),
+        ),
+        checksum=checksum,
+        append_attachment_list=append_attachment_list,
+        checksums=checksums,
+        cleanup_dirs=cleanup_dirs,
     )
 
 
@@ -622,6 +944,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--manifest",
         help="Read send options from a JSON manifest. CLI options override manifest values.",
+    )
+    parser.add_argument(
+        "--config",
+        help=f"Read defaults and policy from a JSON config file. Default: {DEFAULT_CONFIG_FILE}.",
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Do not read the default Mailato config file.",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=[DEFAULT_PROVIDER],
+        help="Delivery provider. Currently only resend is implemented.",
     )
     parser.add_argument(
         "--to",
@@ -652,7 +988,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--file",
         action="append",
-        help="Path to a local attachment. Repeat for multiple attachments.",
+        help="Path or glob pattern for a local attachment. Repeat for multiple attachments.",
+    )
+    parser.add_argument(
+        "--zip",
+        action="append",
+        help="File or directory to zip and attach. Repeat for multiple sources.",
+    )
+    parser.add_argument(
+        "--zip-name",
+        help="Filename for the generated zip attachment.",
     )
     parser.add_argument(
         "--max-mb",
@@ -678,6 +1023,45 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Optional Resend Idempotency-Key header. Auto-generated by default.",
     )
     parser.add_argument(
+        "--audit-id",
+        help="Optional audit id written to sanitized logs and JSON output.",
+    )
+    parser.add_argument(
+        "--checksum",
+        action="store_true",
+        help="Compute SHA-256 checksums for attachments and include them in preview/logs.",
+    )
+    parser.add_argument(
+        "--append-attachment-list",
+        action="store_true",
+        help="Append attachment names, sizes, and checksums to the outgoing email body.",
+    )
+    parser.add_argument(
+        "--allow-domain",
+        action="append",
+        help="Allow sending only to this recipient domain. Repeat for multiple domains.",
+    )
+    parser.add_argument(
+        "--allow-extension",
+        action="append",
+        help="Allow only this attachment extension. Repeat for multiple extensions.",
+    )
+    parser.add_argument(
+        "--max-recipients",
+        type=int,
+        help="Maximum total number of To/Cc/Bcc recipients.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print preview or send result as JSON.",
+    )
+    parser.add_argument(
+        "--dry-run-json",
+        action="store_true",
+        help="Print the dry-run preview as JSON and exit successfully without sending.",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="Actually send the email after printing the preview.",
@@ -690,19 +1074,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
+    email: PreparedEmail | None = None
     try:
         args = parse_args(argv)
         email = prepare_email(args)
 
+        if args.dry_run_json:
+            print_json(preview_dict(email))
+            return 0
+
+        if args.json and not args.yes:
+            print_json(preview_dict(email))
+        elif not args.json:
+            print_preview(email)
+
+        if not args.yes:
+            if not args.json:
+                print("Not sent. Add --yes to send this email.")
+            return 2
+
         api_key = os.environ.get("RESEND_API_KEY")
         if not api_key:
             raise ConfigError("RESEND_API_KEY is not set.")
-
-        print_preview(email)
-
-        if not args.yes:
-            print("Not sent. Add --yes to send this email.")
-            return 2
 
         payload = build_payload(
             mail_from=email.mail_from,
@@ -711,7 +1104,7 @@ def main(argv: list[str]) -> int:
             bcc=email.bcc,
             reply_to=email.reply_to,
             subject=email.subject,
-            body=email.body,
+            body=render_body(email),
             attachment_paths=email.attachment_paths,
         )
 
@@ -743,13 +1136,32 @@ def main(argv: list[str]) -> int:
             email_id=str(email_id) if email_id else None,
         )
         if email_id:
-            print(f"Sent. Resend email id: {email_id}")
+            if args.json:
+                result = preview_dict(email)
+                result.update(
+                    {
+                        "status": "sent",
+                        "email_id": email_id,
+                        "attempts": attempts,
+                    }
+                )
+                print_json(result)
+            else:
+                print(f"Sent. Resend email id: {email_id}")
         else:
-            print("Sent. Resend did not return an email id.")
+            if args.json:
+                result = preview_dict(email)
+                result.update({"status": "sent", "email_id": None, "attempts": attempts})
+                print_json(result)
+            else:
+                print("Sent. Resend did not return an email id.")
         return 0
     except ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if email is not None:
+            cleanup_prepared_email(email)
 
 
 def main_entry() -> None:

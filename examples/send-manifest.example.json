@@ -5,7 +5,12 @@
   "reply_to": ["Sender <no-reply@example.com>"],
   "subject": "文件发送",
   "body_file": "body.txt",
+  "checksum": true,
   "files": ["out/file-1.pdf", "out/file-2.pdf"],
   "max_mb": 25,
-  "retries": 2
+  "retries": 2,
+  "append_attachment_list": true,
+  "allowed_domains": ["example.com"],
+  "allowed_extensions": ["pdf"],
+  "max_recipients": 3
 }

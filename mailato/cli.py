@@ -38,6 +38,7 @@ def load_log_records(path: Path) -> list[dict[str, object]]:
 
 def command_doctor(args: argparse.Namespace) -> int:
     checks = []
+    config: dict[str, object] = {}
 
     def add(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "ok": ok, "detail": detail})
@@ -51,8 +52,24 @@ def command_doctor(args: argparse.Namespace) -> int:
     except ImportError:
         add("certifi", False, "certifi is not installed")
 
-    api_key_configured = bool(os.environ.get("RESEND_API_KEY"))
-    add("RESEND_API_KEY", api_key_configured, "configured" if api_key_configured else "missing")
+    config_path = Path(args.config).expanduser() if args.config else send_attachment.DEFAULT_CONFIG_FILE
+    if args.no_config:
+        add("config", True, "config disabled")
+    elif config_path.exists():
+        try:
+            config = send_attachment.load_config(config_path)
+            add("config", True, str(config_path))
+        except send_attachment.ConfigError as exc:
+            add("config", False, str(exc))
+    else:
+        add("config", True, f"not found: {config_path}")
+
+    provider = str(
+        os.environ.get("MAILATO_PROVIDER")
+        or config.get("provider")
+        or send_attachment.DEFAULT_PROVIDER
+    ).lower()
+    add("provider", provider in send_attachment.SUPPORTED_PROVIDERS, provider)
 
     mail_from = os.environ.get("MAIL_FROM", "")
     try:
@@ -61,21 +78,36 @@ def command_doctor(args: argparse.Namespace) -> int:
     except send_attachment.ConfigError as exc:
         add("MAIL_FROM", False, str(exc))
 
-    config_path = Path(args.config).expanduser() if args.config else send_attachment.DEFAULT_CONFIG_FILE
-    if args.no_config:
-        add("config", True, "config disabled")
-    elif config_path.exists():
-        try:
-            send_attachment.load_config(config_path)
-            add("config", True, str(config_path))
-        except send_attachment.ConfigError as exc:
-            add("config", False, str(exc))
-    else:
-        add("config", True, f"not found: {config_path}")
+    if provider == send_attachment.SMTP_PROVIDER:
+        smtp_host = os.environ.get("SMTP_HOST") or str(config.get("smtp_host") or "")
+        smtp_port = os.environ.get("SMTP_PORT") or str(config.get("smtp_port") or send_attachment.DEFAULT_SMTP_PORT)
+        smtp_security = str(
+            os.environ.get("SMTP_SECURITY")
+            or config.get("smtp_security")
+            or send_attachment.DEFAULT_SMTP_SECURITY
+        ).lower()
+        smtp_user = os.environ.get("SMTP_USER") or str(config.get("smtp_user") or "")
+        smtp_password_configured = bool(os.environ.get("SMTP_PASSWORD"))
 
-    endpoint = os.environ.get("RESEND_ENDPOINT", send_attachment.DEFAULT_RESEND_ENDPOINT)
-    parsed = urlparse(endpoint)
-    add("endpoint", parsed.scheme == "https" and bool(parsed.netloc), endpoint)
+        add("SMTP_HOST", bool(smtp_host), smtp_host or "missing")
+        try:
+            port = send_attachment.parse_optional_int(smtp_port, field_name="SMTP_PORT")
+            add("SMTP_PORT", bool(port and port > 0), str(port))
+        except send_attachment.ConfigError as exc:
+            add("SMTP_PORT", False, str(exc))
+        add("SMTP_SECURITY", smtp_security in send_attachment.SMTP_SECURITY_CHOICES, smtp_security)
+        add("SMTP_USER", bool(smtp_user), "configured" if smtp_user else "missing")
+        add(
+            "SMTP_PASSWORD",
+            smtp_password_configured,
+            "configured" if smtp_password_configured else "missing",
+        )
+    else:
+        api_key_configured = bool(os.environ.get("RESEND_API_KEY"))
+        add("RESEND_API_KEY", api_key_configured, "configured" if api_key_configured else "missing")
+        endpoint = os.environ.get("RESEND_ENDPOINT", send_attachment.DEFAULT_RESEND_ENDPOINT)
+        parsed = urlparse(endpoint)
+        add("endpoint", parsed.scheme == "https" and bool(parsed.netloc), endpoint)
 
     ok = all(bool(check["ok"]) for check in checks)
     result = {
@@ -105,7 +137,7 @@ def command_init(args: argparse.Namespace) -> int:
         raise send_attachment.ConfigError("MAIL_FROM is required for init.")
 
     config: dict[str, object] = {
-        "provider": "resend",
+        "provider": args.provider,
         "mail_from": mail_from,
         "log_file": str(send_attachment.DEFAULT_LOG_FILE),
         "max_mb": args.max_mb,
@@ -116,12 +148,21 @@ def command_init(args: argparse.Namespace) -> int:
         "checksum": args.checksum,
         "append_attachment_list": args.append_attachment_list,
     }
+    if args.provider == send_attachment.SMTP_PROVIDER:
+        config.update(
+            {
+                "smtp_host": args.smtp_host,
+                "smtp_port": args.smtp_port,
+                "smtp_user": args.smtp_user,
+                "smtp_security": args.smtp_security,
+            }
+        )
     config = {key: value for key, value in config.items() if value not in (None, [], "")}
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"Wrote config: {config_path}")
-    print("This file does not contain RESEND_API_KEY.")
+    print("This file does not contain API keys or SMTP passwords.")
     return 0
 
 
@@ -130,7 +171,7 @@ def command_test(args: argparse.Namespace) -> int:
         tmp_path = Path(tmp)
         body_file = tmp_path / "body.txt"
         attachment_file = tmp_path / "mailato-test.txt"
-        body_file.write_text("This is a Mailato/Resend test email. Please ignore.\n", encoding="utf-8")
+        body_file.write_text("This is a Mailato test email. Please ignore.\n", encoding="utf-8")
         attachment_file.write_text(
             f"mailato test sent at {datetime.now(UTC).isoformat()}\n",
             encoding="utf-8",
@@ -231,7 +272,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     init = subparsers.add_parser("init", help="Write a non-secret Mailato config file.")
     init.add_argument("--config")
+    init.add_argument(
+        "--provider",
+        choices=send_attachment.SUPPORTED_PROVIDERS,
+        default=send_attachment.DEFAULT_PROVIDER,
+    )
     init.add_argument("--mail-from")
+    init.add_argument("--smtp-host")
+    init.add_argument("--smtp-port", type=int)
+    init.add_argument("--smtp-user")
+    init.add_argument("--smtp-security", choices=send_attachment.SMTP_SECURITY_CHOICES)
     init.add_argument("--max-mb", type=float, default=send_attachment.DEFAULT_MAX_ATTACHMENT_MIB)
     init.add_argument("--retries", type=int, default=send_attachment.DEFAULT_RETRIES)
     init.add_argument("--allow-domain", action="append")
@@ -260,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--reply-to", action="append")
     create.add_argument("--subject", required=True)
     create.add_argument("--body-file", required=True)
-    create.add_argument("--file", required=True, action="append")
+    create.add_argument("--file", action="append")
     create.add_argument("--max-mb", type=float, default=send_attachment.DEFAULT_MAX_ATTACHMENT_MIB)
     create.add_argument("--retries", type=int, default=send_attachment.DEFAULT_RETRIES)
     create.add_argument("--audit-id")

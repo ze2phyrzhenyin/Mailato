@@ -6,6 +6,7 @@ workflows, coding agents, and automation scripts.
 ## Current Scope
 
 - Resend provider
+- SMTP provider for existing mailbox accounts
 - Local attachment delivery
 - Manifest automation
 - Sanitized logs

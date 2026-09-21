@@ -32,6 +32,27 @@ class CliTests(unittest.TestCase):
         data = json.loads(stdout.getvalue())
         self.assertEqual(data["status"], "ok")
 
+    def test_doctor_json_reports_smtp_environment(self):
+        stdout = io.StringIO()
+        with patch.dict(
+            os.environ,
+            {
+                "MAILATO_PROVIDER": "smtp",
+                "MAIL_FROM": "Sender <sender@example.com>",
+                "SMTP_HOST": "ssl0.ovh.net",
+                "SMTP_PORT": "465",
+                "SMTP_USER": "sender@example.com",
+                "SMTP_PASSWORD": "secret",
+                "SMTP_SECURITY": "ssl",
+            },
+            clear=True,
+        ), contextlib.redirect_stdout(stdout):
+            status = cli.main(["doctor", "--json", "--no-config"])
+
+        self.assertEqual(status, 0)
+        data = json.loads(stdout.getvalue())
+        self.assertEqual(data["status"], "ok")
+
     def test_manifest_create_writes_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "send.json"
@@ -61,6 +82,27 @@ class CliTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(data["to"], ["recipient@example.com"])
         self.assertEqual(data["files"], ["out/a.pdf", "out/b.pdf"])
+
+    def test_manifest_create_allows_no_files(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            status = cli.main(
+                [
+                    "manifest",
+                    "create",
+                    "--to",
+                    "recipient@example.com",
+                    "--subject",
+                    "Subject",
+                    "--body-file",
+                    "body.txt",
+                ]
+            )
+
+        data = json.loads(stdout.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(data["to"], ["recipient@example.com"])
+        self.assertNotIn("files", data)
 
     def test_test_subcommand_dry_run_json(self):
         stdout = io.StringIO()

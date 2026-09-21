@@ -1,13 +1,13 @@
 # Mailato
 
-Mailato is a small Resend-powered CLI for sending local files as email
+Mailato is a small email CLI for sending local files as email
 attachments. It is built for terminal workflows and Codex-style automation:
 secrets stay in environment variables, attachments are size-checked before
 send, and every real send requires an explicit `--yes`.
 
 ## Features
 
-- Send one or more local attachments through the Resend Email API.
+- Send plain-text email with optional local attachments through the Resend Email API or SMTP.
 - Keep `RESEND_API_KEY` out of code, logs, manifests, and shell history.
 - Preview recipient, subject, attachment paths, and sizes before sending.
 - Support `to`, `cc`, `bcc`, and `reply-to`.
@@ -23,8 +23,7 @@ send, and every real send requires an explicit `--yes`.
   extensions, and maximum recipient count.
 - Log sanitized send metadata without body text, attachment contents, API keys,
   or Bcc addresses.
-- Retry transient network, rate-limit, and 5xx failures with the same Resend
-  idempotency key.
+- Retry transient network, rate-limit, and provider-side failures.
 
 ## Name
 
@@ -34,9 +33,7 @@ compatibility send shortcut is `mailato-send`.
 ## Requirements
 
 - Python 3.11 or newer
-- A Resend API key
-- A verified Resend sender domain, unless you are only using Resend's testing
-  flow
+- A Resend API key and verified sender domain, or an SMTP mailbox account
 
 ## Install
 
@@ -68,7 +65,12 @@ Mailato reads secrets from the environment:
 ```sh
 export RESEND_API_KEY="re_xxxxx"
 export MAIL_FROM="Your Name <sender@your-domain.com>"
+export MAIL_REPLY_TO="reply@example.com"
 ```
+
+`MAIL_FROM` controls both the display name and sender address. The optional
+`MAIL_REPLY_TO` provides a default Reply-To address; a manifest or
+`--reply-to` value overrides it for an individual message.
 
 On macOS, this repository includes a helper that stores the Resend API key in
 Keychain and writes only a Keychain lookup plus `MAIL_FROM` into `~/.zshrc`:
@@ -80,6 +82,24 @@ source ~/.zshrc
 
 Do not commit `.env` files, API keys, real message bodies, or send logs.
 
+### SMTP Provider
+
+To send through an existing mailbox provider such as OVH for `zhaoyang.fr`,
+use SMTP instead of making the server itself a mail exchanger:
+
+```sh
+export MAILATO_PROVIDER=smtp
+export MAIL_FROM="Your Name <sender@zhaoyang.fr>"
+export SMTP_HOST=ssl0.ovh.net
+export SMTP_PORT=465
+export SMTP_SECURITY=ssl
+export SMTP_USER=sender@zhaoyang.fr
+export SMTP_PASSWORD="mailbox-password-or-app-password"
+```
+
+`SMTP_PASSWORD` is intentionally read only from the environment. Do not pass it
+on the command line, in manifests, or in non-secret config files.
+
 Create a non-secret config file:
 
 ```sh
@@ -87,6 +107,19 @@ mailato init --mail-from "Sender <no-reply@example.com>" --force
 ```
 
 See [examples/config.example.json](examples/config.example.json).
+
+## Send Email
+
+Plain-text email can be sent without attachments:
+
+```sh
+mailato send \
+  --to recipient@example.com \
+  --subject "Interview update" \
+  --body-file ./body.txt
+```
+
+Add `--yes` only after the preview is correct.
 
 ## Send Attachments
 
@@ -165,7 +198,7 @@ file's directory.
   "subject": "File delivery",
   "body_file": "body.txt",
   "files": ["out/file-1.pdf", "out/file-2.pdf"],
-  "max_mb": 25,
+  "max_mb": 30,
   "retries": 2
 }
 ```
@@ -200,7 +233,8 @@ mailato send --manifest ./send.json --dry-run-json
 mailato send --manifest ./send.json --json --yes
 ```
 
-`--dry-run-json` exits successfully without requiring `RESEND_API_KEY`.
+`--dry-run-json` exits successfully without requiring `RESEND_API_KEY` or
+`SMTP_PASSWORD`.
 
 ## Zips, Globs, And Checksums
 
@@ -251,8 +285,8 @@ Successful and failed real send attempts are written to:
 ```
 
 The log includes timestamp, recipients, subject, attachment names/sizes, attempt
-count, status, and Resend email id. It does not include the API key, email body,
-attachment contents, or Bcc addresses.
+count, status, and provider message id when available. It does not include API
+keys, SMTP passwords, email body, attachment contents, or Bcc addresses.
 
 Disable logging:
 
@@ -283,10 +317,11 @@ Actually send it:
 
 ## Safety Defaults
 
-- `RESEND_API_KEY` and `MAIL_FROM` are read from the environment.
-- The API key is never printed.
+- `RESEND_API_KEY`/`SMTP_PASSWORD`, `MAIL_FROM`, and optional
+  `MAIL_REPLY_TO` are read from the environment.
+- API keys and SMTP passwords are never printed.
 - Email body and attachment contents are never logged.
-- The default per-file raw attachment limit is 25 MiB via `--max-mb 25`.
+- The default per-file raw attachment limit is 30 MiB via `--max-mb 30`.
 - Mailato rejects all attachments together if their Base64 size would exceed
   Resend's 40 MiB email limit.
 - Multiple recipients can be passed with repeated address flags or
@@ -300,7 +335,7 @@ Actually send it:
 ```text
 Complete the task, then email the two final generated files.
 
-Do not ask for or print RESEND_API_KEY.
+Do not ask for or print RESEND_API_KEY or SMTP_PASSWORD.
 Use this command after verifying both files exist:
 
 source ~/.zshrc
@@ -312,7 +347,7 @@ mailato send \
   --file "/absolute/path/to/file-2" \
   --yes
 
-If sending succeeds, report the Resend email id. If it fails, report the
+If sending succeeds, report the provider message id. If it fails, report the
 non-sensitive command and error message.
 ```
 

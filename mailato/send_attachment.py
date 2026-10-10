@@ -41,7 +41,7 @@ SMTP_SECURITY_CHOICES = ("ssl", "starttls", "none")
 DEFAULT_SMTP_TIMEOUT = 30
 DEFAULT_CONFIG_FILE = Path.home() / ".mailato" / "config.json"
 DEFAULT_LOG_FILE = Path.home() / ".mailato" / "send-log.jsonl"
-USER_AGENT = "mailato/0.3"
+USER_AGENT = "mailato/0.4"
 
 
 class ConfigError(ValueError):
@@ -440,48 +440,61 @@ def build_smtp_message(email: PreparedEmail, *, body: str | None = None) -> Emai
 
 
 def send_smtp_email(email: PreparedEmail) -> dict[str, Any]:
-    if not email.smtp_host:
+    message = build_smtp_message(email)
+    return deliver_smtp_message(
+        message,
+        mail_from=email.mail_from,
+        recipients=email.to + email.cc + email.bcc,
+        host=email.smtp_host,
+        port=email.smtp_port,
+        user=email.smtp_user,
+        password=email.smtp_password,
+        security=email.smtp_security,
+        timeout=email.smtp_timeout,
+    )
+
+
+def deliver_smtp_message(
+    message: EmailMessage,
+    *,
+    mail_from: str,
+    recipients: list[str],
+    host: str | None,
+    port: int | None,
+    user: str | None = None,
+    password: str | None = None,
+    security: str | None = None,
+    timeout: int = DEFAULT_SMTP_TIMEOUT,
+) -> dict[str, Any]:
+    if not host:
         raise ConfigError("SMTP_HOST is not set.")
-    if email.smtp_port is None:
+    if port is None:
         raise ConfigError("SMTP_PORT is not set.")
-    if email.smtp_user and not email.smtp_password:
+    if user and not password:
         raise ConfigError("SMTP_PASSWORD is not set.")
-    if email.smtp_password and not email.smtp_user:
+    if password and not user:
         raise ConfigError("SMTP_USER is not set.")
 
-    message = build_smtp_message(email)
-    from_addr = parse_email_address(email.mail_from, field_name="from")
-    recipients = [
-        parse_email_address(address, field_name="recipient")
-        for address in email.to + email.cc + email.bcc
-    ]
+    from_addr = parse_email_address(mail_from, field_name="from")
+    to_addrs = [parse_email_address(address, field_name="recipient") for address in recipients]
     context = create_ssl_context()
-    security = email.smtp_security or DEFAULT_SMTP_SECURITY
+    security = security or DEFAULT_SMTP_SECURITY
 
     try:
         if security == "ssl":
-            with smtplib.SMTP_SSL(
-                email.smtp_host,
-                email.smtp_port,
-                timeout=email.smtp_timeout,
-                context=context,
-            ) as server:
-                if email.smtp_user:
-                    server.login(email.smtp_user, email.smtp_password or "")
-                refused = server.send_message(message, from_addr=from_addr, to_addrs=recipients)
+            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
+                if user:
+                    server.login(user, password or "")
+                refused = server.send_message(message, from_addr=from_addr, to_addrs=to_addrs)
         else:
-            with smtplib.SMTP(
-                email.smtp_host,
-                email.smtp_port,
-                timeout=email.smtp_timeout,
-            ) as server:
+            with smtplib.SMTP(host, port, timeout=timeout) as server:
                 server.ehlo()
                 if security == "starttls":
                     server.starttls(context=context)
                     server.ehlo()
-                if email.smtp_user:
-                    server.login(email.smtp_user, email.smtp_password or "")
-                refused = server.send_message(message, from_addr=from_addr, to_addrs=recipients)
+                if user:
+                    server.login(user, password or "")
+                refused = server.send_message(message, from_addr=from_addr, to_addrs=to_addrs)
     except smtplib.SMTPAuthenticationError as exc:
         code = getattr(exc, "smtp_code", "")
         suffix = f" ({code})" if code else ""

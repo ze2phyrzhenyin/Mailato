@@ -8,6 +8,7 @@ send, and every real send requires an explicit `--yes`.
 ## Features
 
 - Send plain-text email with optional local attachments through the Resend Email API or SMTP.
+- Send from Python code with `mailato.api`, including HTML bodies and inline images.
 - Keep `RESEND_API_KEY` out of code, logs, manifests, and shell history.
 - Preview recipient, subject, attachment paths, and sizes before sending.
 - Support `to`, `cc`, `bcc`, and `reply-to`.
@@ -235,6 +236,40 @@ mailato send --manifest ./send.json --json --yes
 
 `--dry-run-json` exits successfully without requiring `RESEND_API_KEY` or
 `SMTP_PASSWORD`.
+
+## Python API
+
+Services can send without the command line. The message is built in memory,
+with an optional HTML body and inline images:
+
+```python
+from mailato.api import Attachment, Message, Settings, send
+
+settings = Settings.from_env()  # same variables as the command line
+result = send(
+    Message(
+        to=["recipient@example.com"],
+        subject="Report",
+        text="Plain-text body (always required).",
+        html='<p>HTML body</p><img src="cid:logo">',
+        attachments=[
+            Attachment("report.pdf", pdf_bytes, "application/pdf"),
+            Attachment("logo.png", png_bytes, "image/png", content_id="logo"),
+        ],
+    ),
+    settings,
+    idempotency_key="report-42",
+)
+print(result.message_id, result.attempts)
+```
+
+`send` raises `ConfigError` before anything is sent when the message or the
+settings are invalid, and `SendError` when the provider refuses or cannot be
+reached. There is no `--yes` confirmation in the library: calling `send`
+sends. Use `Settings(allowed_domains=..., max_recipients=...)` to restrict
+recipients. Nothing is logged unless `Settings.log_file` is set; the record
+format is the one `mailato logs` reads. With Resend the idempotency key
+prevents a duplicate email when a request is repeated; SMTP has no equivalent.
 
 ## Zips, Globs, And Checksums
 

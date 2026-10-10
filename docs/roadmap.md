@@ -12,10 +12,11 @@ workflows, coding agents, and automation scripts.
 - Sanitized logs
 - Safety policies
 - Agent-friendly JSON output
+- Python API (`mailato.api`) with HTML bodies, in-memory attachments and inline images
 
 ## Next High-Value Work
 
-1. Add a stable public Python API around the internal send pipeline.
+1. Move the command line onto `mailato.api` so both share one send pipeline.
 2. Add signed manifest support for stricter agent workflows.
 3. Add optional S3/R2 upload plus email link delivery for files that exceed
    email attachment limits.

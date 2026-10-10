@@ -5,8 +5,14 @@ All notable changes to Mailato are documented here.
 This project follows semantic versioning while it is useful to do so. Until
 `1.0.0`, command-line flags and manifest fields may still change.
 
-## Unreleased
+## 0.4.0 - 2026-10-10
 
+- Added `mailato.api`, a library interface for services: `send(Message, Settings)`
+  returns a `SendResult` and raises `ConfigError` / `SendError`. It has no
+  `--yes` gate; the caller decides when to send.
+- Library messages support an HTML body next to the required plain-text body,
+  in-memory attachments, and inline images referenced by `cid:`.
+- The command line is unchanged.
 - Added SMTP delivery support for existing mailbox providers, configured via
   `MAILATO_PROVIDER=smtp` and server-side SMTP environment variables.
 - Changed the default per-file raw attachment limit to 30 MiB, matching

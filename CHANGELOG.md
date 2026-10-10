@@ -5,6 +5,13 @@ All notable changes to Mailato are documented here.
 This project follows semantic versioning while it is useful to do so. Until
 `1.0.0`, command-line flags and manifest fields may still change.
 
+## Unreleased
+
+- Added SMTP delivery support for existing mailbox providers, configured via
+  `MAILATO_PROVIDER=smtp` and server-side SMTP environment variables.
+- Changed the default per-file raw attachment limit to 30 MiB, matching
+  Resend's 40 MiB encoded email limit.
+
 ## 0.3.0 - 2026-05-15
 
 - Added the `mailato` main CLI with `send`, `doctor`, `init`, `test`, `manifest`, and `logs` subcommands.

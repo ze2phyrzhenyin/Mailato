@@ -1,0 +1,16 @@
+{
+  "provider": "smtp",
+  "mail_from": "Sender <sender@zhaoyang.fr>",
+  "smtp_host": "ssl0.ovh.net",
+  "smtp_port": 465,
+  "smtp_user": "sender@zhaoyang.fr",
+  "smtp_security": "ssl",
+  "log_file": "~/.mailato/send-log.jsonl",
+  "max_mb": 30,
+  "retries": 2,
+  "allowed_domains": ["example.com"],
+  "allowed_extensions": ["pdf", "docx", "zip"],
+  "max_recipients": 3,
+  "checksum": true,
+  "append_attachment_list": true
+}

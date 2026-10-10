@@ -135,6 +135,54 @@ class SendAttachmentTests(unittest.TestCase):
         self.assertEqual(email.retries, 0)
         self.assertEqual(email.log_file.resolve(), (manifest.parent / "send-log.jsonl").resolve())
 
+    def test_prepare_email_allows_plain_text_without_attachments(self):
+        args = send_attachment.parse_args(
+            [
+                "--to",
+                "recipient@example.com",
+                "--subject",
+                "Subject",
+                "--body",
+                "Body",
+            ]
+        )
+        with patch.dict(
+            os.environ,
+            {"MAIL_FROM": "Sender <sender@example.com>"},
+            clear=True,
+        ):
+            email = send_attachment.prepare_email(args)
+
+        self.assertEqual(email.to, ["recipient@example.com"])
+        self.assertEqual(email.subject, "Subject")
+        self.assertEqual(email.body, "Body")
+        self.assertEqual(email.attachment_paths, [])
+        self.assertEqual(email.attachments, [])
+
+    def test_prepare_email_reads_default_reply_to_from_environment(self):
+        args = send_attachment.parse_args(
+            [
+                "--to",
+                "recipient@example.com",
+                "--subject",
+                "Subject",
+                "--body",
+                "Body",
+            ]
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "MAIL_FROM": "Rex <noreply@rex31.com>",
+                "MAIL_REPLY_TO": "rex31fr@hotmail.com",
+            },
+            clear=True,
+        ):
+            email = send_attachment.prepare_email(args)
+
+        self.assertEqual(email.mail_from, "Rex <noreply@rex31.com>")
+        self.assertEqual(email.reply_to, ["rex31fr@hotmail.com"])
+
     def test_prepare_email_expands_globs_and_computes_checksums(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -169,6 +217,47 @@ class SendAttachmentTests(unittest.TestCase):
 
         self.assertEqual([path.name for path in email.attachment_paths], ["first.txt", "second.txt"])
         self.assertEqual(len(email.checksums), 2)
+
+    def test_prepare_email_reads_smtp_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_bytes(b"hello")
+            args = send_attachment.parse_args(
+                [
+                    "--provider",
+                    "smtp",
+                    "--to",
+                    "recipient@example.com",
+                    "--subject",
+                    "Subject",
+                    "--body",
+                    "Body",
+                    "--file",
+                    str(path),
+                ]
+            )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "MAIL_FROM": "Sender <sender@example.com>",
+                    "SMTP_HOST": "ssl0.ovh.net",
+                    "SMTP_PORT": "465",
+                    "SMTP_USER": "sender@example.com",
+                    "SMTP_PASSWORD": "secret",
+                    "SMTP_SECURITY": "ssl",
+                },
+                clear=True,
+            ):
+                email = send_attachment.prepare_email(args)
+
+        self.assertEqual(email.provider, "smtp")
+        self.assertEqual(email.smtp_host, "ssl0.ovh.net")
+        self.assertEqual(email.smtp_port, 465)
+        self.assertEqual(email.smtp_user, "sender@example.com")
+        self.assertEqual(email.smtp_password, "secret")
+        self.assertEqual(email.smtp_security, "ssl")
+        self.assertTrue(send_attachment.preview_dict(email)["smtp"]["user_configured"])
 
     def test_prepare_email_rejects_disallowed_recipient_domain(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,6 +430,120 @@ class SendAttachmentTests(unittest.TestCase):
             [{"filename": "attachment.txt", "size_bytes": 5, "sha256": "abc123"}],
         )
         self.assertEqual(record["audit_id"], "audit-1")
+
+    def test_build_smtp_message_omits_bcc_and_attaches_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_text("hello", encoding="utf-8")
+            email = send_attachment.PreparedEmail(
+                provider="smtp",
+                mail_from="Sender <sender@example.com>",
+                to=["recipient@example.com"],
+                cc=["copy@example.com"],
+                bcc=["hidden@example.com"],
+                reply_to=["reply@example.com"],
+                subject="Subject",
+                body="Body",
+                attachment_paths=[path],
+                attachments=[(path, 5)],
+                max_bytes=1024,
+                endpoint="https://api.resend.com/emails",
+                retries=0,
+                log_file=None,
+                idempotency_key="key",
+                audit_id=None,
+                checksum=False,
+                append_attachment_list=False,
+                checksums={},
+                cleanup_dirs=[],
+                smtp_host="ssl0.ovh.net",
+                smtp_port=465,
+                smtp_user="sender@example.com",
+                smtp_password="secret",
+                smtp_security="ssl",
+            )
+
+            message = send_attachment.build_smtp_message(email)
+
+        self.assertEqual(message["From"], "Sender <sender@example.com>")
+        self.assertEqual(message["To"], "recipient@example.com")
+        self.assertEqual(message["Cc"], "copy@example.com")
+        self.assertEqual(message["Reply-To"], "reply@example.com")
+        self.assertNotIn("Bcc", message)
+        self.assertEqual([part.get_filename() for part in message.iter_attachments()], ["attachment.txt"])
+
+    def test_send_smtp_email_uses_ssl_login_and_envelope_recipients(self):
+        captured = {}
+
+        class FakeSMTP:
+            def __init__(self, host, port, *, timeout, context):
+                captured["host"] = host
+                captured["port"] = port
+                captured["timeout"] = timeout
+                captured["context"] = context
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def login(self, user, password):
+                captured["login"] = (user, password)
+
+            def send_message(self, message, *, from_addr, to_addrs):
+                captured["message"] = message
+                captured["from_addr"] = from_addr
+                captured["to_addrs"] = to_addrs
+                return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attachment.txt"
+            path.write_text("hello", encoding="utf-8")
+            email = send_attachment.PreparedEmail(
+                provider="smtp",
+                mail_from="Sender <sender@example.com>",
+                to=["recipient@example.com"],
+                cc=["copy@example.com"],
+                bcc=["hidden@example.com"],
+                reply_to=[],
+                subject="Subject",
+                body="Body",
+                attachment_paths=[path],
+                attachments=[(path, 5)],
+                max_bytes=1024,
+                endpoint="https://api.resend.com/emails",
+                retries=0,
+                log_file=None,
+                idempotency_key="key",
+                audit_id=None,
+                checksum=False,
+                append_attachment_list=False,
+                checksums={},
+                cleanup_dirs=[],
+                smtp_host="ssl0.ovh.net",
+                smtp_port=465,
+                smtp_user="sender@example.com",
+                smtp_password="secret",
+                smtp_security="ssl",
+                smtp_timeout=12,
+            )
+
+            with patch.object(send_attachment.smtplib, "SMTP_SSL", FakeSMTP):
+                response = send_attachment.send_smtp_email(email)
+
+        self.assertTrue(response["id"])
+        self.assertEqual(captured["host"], "ssl0.ovh.net")
+        self.assertEqual(captured["port"], 465)
+        self.assertEqual(captured["timeout"], 12)
+        self.assertIsNotNone(captured["context"])
+        self.assertEqual(captured["login"], ("sender@example.com", "secret"))
+        self.assertEqual(captured["from_addr"], "sender@example.com")
+        self.assertEqual(
+            captured["to_addrs"],
+            ["recipient@example.com", "copy@example.com", "hidden@example.com"],
+        )
+        self.assertNotIn("Bcc", captured["message"])
 
     def test_send_with_retries_retries_transient_error(self):
         calls = {"count": 0}

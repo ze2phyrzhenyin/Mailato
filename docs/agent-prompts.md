@@ -9,7 +9,7 @@ Mailato.
 Complete the task, then prepare an email preview for the final generated files.
 
 Rules:
-- Do not ask for or print RESEND_API_KEY.
+- Do not ask for or print RESEND_API_KEY or SMTP_PASSWORD.
 - Verify every attachment exists before invoking Mailato.
 - Use source ~/.zshrc before the command if the environment is not already loaded.
 - Use --dry-run-json and report the parsed JSON preview.
@@ -33,10 +33,10 @@ mailato send \
 Send the already-previewed files.
 
 Rules:
-- Do not ask for or print RESEND_API_KEY.
-- Use Mailato, not SMTP.
+- Do not ask for or print RESEND_API_KEY or SMTP_PASSWORD.
+- Use Mailato, not raw SMTP scripts.
 - Use --json --yes so the result is machine-readable.
-- If sending succeeds, report the Resend email id.
+- If sending succeeds, report the provider message id.
 - If sending fails, report the non-sensitive command and error.
 
 source ~/.zshrc

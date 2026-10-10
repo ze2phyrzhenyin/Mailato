@@ -1,4 +1,4 @@
-"""Send local attachments through the Resend API."""
+"""Send local attachments through email delivery providers."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import base64
 import glob
 import hashlib
 import json
+import mimetypes
 import os
 import shutil
+import smtplib
 import ssl
 import sys
 import tempfile
@@ -16,7 +18,8 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from email.utils import parseaddr
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -24,11 +27,18 @@ from urllib.request import Request, urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
-DEFAULT_MAX_ATTACHMENT_MIB = 25
+DEFAULT_MAX_ATTACHMENT_MIB = 30
 RESEND_ENCODED_LIMIT_BYTES = 40 * 1024 * 1024
 DEFAULT_RESEND_ENDPOINT = "https://api.resend.com/emails"
 DEFAULT_RETRIES = 2
-DEFAULT_PROVIDER = "resend"
+RESEND_PROVIDER = "resend"
+SMTP_PROVIDER = "smtp"
+DEFAULT_PROVIDER = RESEND_PROVIDER
+SUPPORTED_PROVIDERS = (RESEND_PROVIDER, SMTP_PROVIDER)
+DEFAULT_SMTP_PORT = 465
+DEFAULT_SMTP_SECURITY = "ssl"
+SMTP_SECURITY_CHOICES = ("ssl", "starttls", "none")
+DEFAULT_SMTP_TIMEOUT = 30
 DEFAULT_CONFIG_FILE = Path.home() / ".mailato" / "config.json"
 DEFAULT_LOG_FILE = Path.home() / ".mailato" / "send-log.jsonl"
 USER_AGENT = "mailato/0.3"
@@ -89,6 +99,18 @@ class ResendAPIError(SendError):
         return text
 
 
+class SMTPSendError(SendError):
+    """Raised for SMTP delivery failures."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        self._retryable = retryable
+        super().__init__(message)
+
+    @property
+    def retryable(self) -> bool:
+        return self._retryable
+
+
 @dataclass(frozen=True)
 class PreparedEmail:
     provider: str
@@ -111,6 +133,12 @@ class PreparedEmail:
     append_attachment_list: bool
     checksums: dict[str, str]
     cleanup_dirs: list[Path]
+    smtp_host: str | None = None
+    smtp_port: int | None = None
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_security: str | None = None
+    smtp_timeout: int = DEFAULT_SMTP_TIMEOUT
 
 
 def parse_address_list(
@@ -172,9 +200,6 @@ def validate_attachment(path: Path, max_bytes: int) -> int:
 
 
 def validate_attachments(paths: list[Path], max_bytes: int) -> list[tuple[Path, int]]:
-    if not paths:
-        raise ConfigError("At least one attachment is required.")
-
     attachments: list[tuple[Path, int]] = []
     total_b64_size = 0
     for path in paths:
@@ -377,6 +402,127 @@ def send_with_retries(
     raise SendError("Send failed without returning a response.")
 
 
+def parse_email_address(address: str, *, field_name: str = "email") -> str:
+    _, parsed = parseaddr(address)
+    if "@" not in parsed:
+        raise ConfigError(f"Invalid {field_name} address: {address}")
+    return parsed
+
+
+def build_smtp_message(email: PreparedEmail, *, body: str | None = None) -> EmailMessage:
+    message = EmailMessage()
+    message["From"] = email.mail_from
+    message["To"] = ", ".join(email.to)
+    if email.cc:
+        message["Cc"] = ", ".join(email.cc)
+    if email.reply_to:
+        message["Reply-To"] = ", ".join(email.reply_to)
+    message["Subject"] = email.subject
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid(idstring="mailato")
+    message["X-Mailer"] = USER_AGENT
+    message.set_content(body if body is not None else render_body(email))
+
+    for attachment_path in email.attachment_paths:
+        content_type, encoding = mimetypes.guess_type(attachment_path.name)
+        if content_type is None or encoding is not None:
+            maintype, subtype = "application", "octet-stream"
+        else:
+            maintype, subtype = content_type.split("/", 1)
+        message.add_attachment(
+            attachment_path.read_bytes(),
+            maintype=maintype,
+            subtype=subtype,
+            filename=attachment_path.name,
+        )
+
+    return message
+
+
+def send_smtp_email(email: PreparedEmail) -> dict[str, Any]:
+    if not email.smtp_host:
+        raise ConfigError("SMTP_HOST is not set.")
+    if email.smtp_port is None:
+        raise ConfigError("SMTP_PORT is not set.")
+    if email.smtp_user and not email.smtp_password:
+        raise ConfigError("SMTP_PASSWORD is not set.")
+    if email.smtp_password and not email.smtp_user:
+        raise ConfigError("SMTP_USER is not set.")
+
+    message = build_smtp_message(email)
+    from_addr = parse_email_address(email.mail_from, field_name="from")
+    recipients = [
+        parse_email_address(address, field_name="recipient")
+        for address in email.to + email.cc + email.bcc
+    ]
+    context = create_ssl_context()
+    security = email.smtp_security or DEFAULT_SMTP_SECURITY
+
+    try:
+        if security == "ssl":
+            with smtplib.SMTP_SSL(
+                email.smtp_host,
+                email.smtp_port,
+                timeout=email.smtp_timeout,
+                context=context,
+            ) as server:
+                if email.smtp_user:
+                    server.login(email.smtp_user, email.smtp_password or "")
+                refused = server.send_message(message, from_addr=from_addr, to_addrs=recipients)
+        else:
+            with smtplib.SMTP(
+                email.smtp_host,
+                email.smtp_port,
+                timeout=email.smtp_timeout,
+            ) as server:
+                server.ehlo()
+                if security == "starttls":
+                    server.starttls(context=context)
+                    server.ehlo()
+                if email.smtp_user:
+                    server.login(email.smtp_user, email.smtp_password or "")
+                refused = server.send_message(message, from_addr=from_addr, to_addrs=recipients)
+    except smtplib.SMTPAuthenticationError as exc:
+        code = getattr(exc, "smtp_code", "")
+        suffix = f" ({code})" if code else ""
+        raise SMTPSendError(f"SMTP authentication failed{suffix}.", retryable=False) from exc
+    except smtplib.SMTPRecipientsRefused as exc:
+        raise SMTPSendError("SMTP refused all recipients.", retryable=False) from exc
+    except smtplib.SMTPResponseException as exc:
+        code = int(getattr(exc, "smtp_code", 0) or 0)
+        retryable = 400 <= code < 500
+        label = f"SMTP server returned {code}" if code else "SMTP server rejected the message"
+        raise SMTPSendError(f"{label}.", retryable=retryable) from exc
+    except (TimeoutError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected) as exc:
+        raise SMTPSendError(f"Could not reach SMTP server: {exc}", retryable=True) from exc
+    except smtplib.SMTPException as exc:
+        raise SMTPSendError(f"SMTP send failed: {exc}", retryable=False) from exc
+
+    if refused:
+        raise SMTPSendError("SMTP refused one or more recipients.", retryable=False)
+
+    return {"id": message["Message-ID"]}
+
+
+def send_smtp_with_retries(email: PreparedEmail) -> tuple[dict[str, Any], int]:
+    attempts_allowed = email.retries + 1
+    for attempt in range(1, attempts_allowed + 1):
+        try:
+            return send_smtp_email(email), attempt
+        except SendError as exc:
+            if not exc.retryable or attempt >= attempts_allowed:
+                setattr(exc, "attempts", attempt)
+                raise
+            delay = min(2 ** (attempt - 1), 8)
+            print(
+                f"SMTP send attempt {attempt} failed; retrying in {delay}s: {exc}",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    raise SendError("SMTP send failed without returning a response.")
+
+
 def create_ssl_context() -> ssl.SSLContext:
     try:
         import certifi
@@ -468,7 +614,7 @@ def attachment_records(email: PreparedEmail) -> list[dict[str, Any]]:
 def preview_dict(email: PreparedEmail) -> dict[str, Any]:
     total_size = sum(size for _, size in email.attachments)
     total_b64_size = sum(encoded_size(size) for _, size in email.attachments)
-    return {
+    data: dict[str, Any] = {
         "status": "preview",
         "provider": email.provider,
         "from": email.mail_from,
@@ -484,6 +630,14 @@ def preview_dict(email: PreparedEmail) -> dict[str, Any]:
         "audit_id": email.audit_id,
         "body": "hidden",
     }
+    if email.provider == SMTP_PROVIDER:
+        data["smtp"] = {
+            "host": email.smtp_host,
+            "port": email.smtp_port,
+            "security": email.smtp_security,
+            "user_configured": bool(email.smtp_user),
+        }
+    return data
 
 
 def print_json(data: dict[str, Any]) -> None:
@@ -491,8 +645,11 @@ def print_json(data: dict[str, Any]) -> None:
 
 
 def print_preview(email: PreparedEmail) -> None:
-    print("Ready to send via Resend:")
+    provider_label = "SMTP" if email.provider == SMTP_PROVIDER else "Resend"
+    print(f"Ready to send via {provider_label}:")
     print(f"  From: {email.mail_from}")
+    if email.provider == SMTP_PROVIDER:
+        print(f"  SMTP: {email.smtp_host}:{email.smtp_port} ({email.smtp_security})")
     print(f"  To: {', '.join(email.to)}")
     if email.cc:
         print(f"  Cc: {', '.join(email.cc)}")
@@ -597,6 +754,18 @@ def manifest_bool(value: Any, *, field_name: str) -> bool | None:
     return value
 
 
+def parse_optional_int(value: Any, *, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be an integer.")
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{field_name} must be an integer.") from exc
+    return result
+
+
 def first_present(*values: Any, default: Any = None) -> Any:
     for value in values:
         if value is not None:
@@ -650,10 +819,7 @@ def normalize_extensions(values: list[str]) -> set[str]:
 
 
 def email_domain(address: str) -> str:
-    _, parsed = parseaddr(address)
-    if "@" not in parsed:
-        raise ConfigError(f"Invalid email address: {address}")
-    return parsed.rsplit("@", 1)[1].lower()
+    return parse_email_address(address).rsplit("@", 1)[1].lower()
 
 
 def enforce_policies(
@@ -743,6 +909,7 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         args.reply_to,
         manifest_list(manifest.get("reply_to"), field_name="reply_to"),
         manifest_list(config.get("reply_to"), field_name="reply_to"),
+        [os.environ["MAIL_REPLY_TO"]] if os.environ.get("MAIL_REPLY_TO") else None,
         default=[],
     )
 
@@ -792,9 +959,6 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         attachment_paths.append(zip_path)
         cleanup_dirs.append(cleanup_dir)
 
-    if not attachment_paths:
-        raise ConfigError("Provide at least one --file, --zip, or manifest files/zip entry.")
-
     max_mb = first_present(
         args.max_mb,
         manifest_number(manifest.get("max_mb"), field_name="max_mb"),
@@ -818,10 +982,14 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         args.provider,
         manifest_string(manifest.get("provider"), field_name="provider"),
         manifest_string(config.get("provider"), field_name="provider"),
+        os.environ.get("MAILATO_PROVIDER"),
         default=DEFAULT_PROVIDER,
     )
-    if provider != DEFAULT_PROVIDER:
-        raise ConfigError("Only the resend provider is implemented in this release.")
+    provider = str(provider).lower()
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ConfigError(
+            f"Unsupported provider {provider!r}. Supported providers: {', '.join(SUPPORTED_PROVIDERS)}."
+        )
 
     endpoint = first_present(
         args.endpoint,
@@ -829,6 +997,58 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         manifest_string(config.get("endpoint"), field_name="endpoint"),
         os.environ.get("RESEND_ENDPOINT", DEFAULT_RESEND_ENDPOINT),
     )
+
+    smtp_host = first_present(
+        args.smtp_host,
+        manifest_string(manifest.get("smtp_host"), field_name="smtp_host"),
+        manifest_string(config.get("smtp_host"), field_name="smtp_host"),
+        os.environ.get("SMTP_HOST"),
+    )
+    smtp_user = first_present(
+        args.smtp_user,
+        manifest_string(manifest.get("smtp_user"), field_name="smtp_user"),
+        manifest_string(config.get("smtp_user"), field_name="smtp_user"),
+        os.environ.get("SMTP_USER"),
+    )
+    smtp_security = first_present(
+        args.smtp_security,
+        manifest_string(manifest.get("smtp_security"), field_name="smtp_security"),
+        manifest_string(config.get("smtp_security"), field_name="smtp_security"),
+        os.environ.get("SMTP_SECURITY"),
+        default=DEFAULT_SMTP_SECURITY,
+    )
+    smtp_security = str(smtp_security).lower()
+    if smtp_security not in SMTP_SECURITY_CHOICES:
+        raise ConfigError(
+            f"Unsupported smtp_security {smtp_security!r}. "
+            f"Supported values: {', '.join(SMTP_SECURITY_CHOICES)}."
+        )
+    smtp_port = parse_optional_int(
+        first_present(
+            args.smtp_port,
+            manifest_number(manifest.get("smtp_port"), field_name="smtp_port"),
+            manifest_number(config.get("smtp_port"), field_name="smtp_port"),
+            os.environ.get("SMTP_PORT"),
+            default=465 if smtp_security == "ssl" else 587,
+        ),
+        field_name="SMTP_PORT",
+    )
+    smtp_timeout = parse_optional_int(
+        first_present(
+            args.smtp_timeout,
+            manifest_number(manifest.get("smtp_timeout"), field_name="smtp_timeout"),
+            manifest_number(config.get("smtp_timeout"), field_name="smtp_timeout"),
+            os.environ.get("SMTP_TIMEOUT"),
+            default=DEFAULT_SMTP_TIMEOUT,
+        ),
+        field_name="SMTP_TIMEOUT",
+    )
+    if smtp_port is not None and smtp_port <= 0:
+        raise ConfigError("SMTP_PORT must be greater than 0.")
+    if smtp_timeout is None or smtp_timeout <= 0:
+        raise ConfigError("SMTP_TIMEOUT must be greater than 0.")
+    if provider == SMTP_PROVIDER and not smtp_host:
+        raise ConfigError("SMTP_HOST is required when provider is smtp.")
 
     log_file: Path | None
     if args.no_log:
@@ -933,13 +1153,18 @@ def prepare_email(args: argparse.Namespace) -> PreparedEmail:
         append_attachment_list=append_attachment_list,
         checksums=checksums,
         cleanup_dirs=cleanup_dirs,
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        smtp_user=smtp_user,
+        smtp_password=os.environ.get("SMTP_PASSWORD"),
+        smtp_security=smtp_security,
+        smtp_timeout=smtp_timeout,
     )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Send local attachments through Resend. "
-        "RESEND_API_KEY and MAIL_FROM must be set in the environment."
+        description="Send plain-text email, optionally with local attachments, through Resend or SMTP. MAIL_FROM must be set in the environment."
     )
     parser.add_argument(
         "--manifest",
@@ -956,8 +1181,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=[DEFAULT_PROVIDER],
-        help="Delivery provider. Currently only resend is implemented.",
+        choices=SUPPORTED_PROVIDERS,
+        help=f"Delivery provider. Default: {DEFAULT_PROVIDER}.",
+    )
+    parser.add_argument("--smtp-host", help="SMTP server hostname, e.g. ssl0.ovh.net.")
+    parser.add_argument("--smtp-port", type=int, help="SMTP server port. Default: 465 for ssl, 587 otherwise.")
+    parser.add_argument("--smtp-user", help="SMTP login username. SMTP_PASSWORD is read only from the environment.")
+    parser.add_argument(
+        "--smtp-security",
+        choices=SMTP_SECURITY_CHOICES,
+        help="SMTP transport security. Default: ssl.",
+    )
+    parser.add_argument(
+        "--smtp-timeout",
+        type=int,
+        help=f"SMTP connection timeout in seconds. Default: {DEFAULT_SMTP_TIMEOUT}.",
     )
     parser.add_argument(
         "--to",
@@ -988,7 +1226,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--file",
         action="append",
-        help="Path or glob pattern for a local attachment. Repeat for multiple attachments.",
+        help="Optional path or glob pattern for a local attachment. Repeat for multiple attachments.",
     )
     parser.add_argument(
         "--zip",
@@ -1093,29 +1331,31 @@ def main(argv: list[str]) -> int:
                 print("Not sent. Add --yes to send this email.")
             return 2
 
-        api_key = os.environ.get("RESEND_API_KEY")
-        if not api_key:
-            raise ConfigError("RESEND_API_KEY is not set.")
-
-        payload = build_payload(
-            mail_from=email.mail_from,
-            to=email.to,
-            cc=email.cc,
-            bcc=email.bcc,
-            reply_to=email.reply_to,
-            subject=email.subject,
-            body=render_body(email),
-            attachment_paths=email.attachment_paths,
-        )
-
         try:
-            response, attempts = send_with_retries(
-                email.endpoint,
-                api_key,
-                payload,
-                retries=email.retries,
-                idempotency_key=email.idempotency_key,
-            )
+            if email.provider == SMTP_PROVIDER:
+                response, attempts = send_smtp_with_retries(email)
+            else:
+                api_key = os.environ.get("RESEND_API_KEY")
+                if not api_key:
+                    raise ConfigError("RESEND_API_KEY is not set.")
+
+                payload = build_payload(
+                    mail_from=email.mail_from,
+                    to=email.to,
+                    cc=email.cc,
+                    bcc=email.bcc,
+                    reply_to=email.reply_to,
+                    subject=email.subject,
+                    body=render_body(email),
+                    attachment_paths=email.attachment_paths,
+                )
+                response, attempts = send_with_retries(
+                    email.endpoint,
+                    api_key,
+                    payload,
+                    retries=email.retries,
+                    idempotency_key=email.idempotency_key,
+                )
         except SendError as exc:
             attempts = int(getattr(exc, "attempts", email.retries + 1))
             append_send_log(
@@ -1147,14 +1387,20 @@ def main(argv: list[str]) -> int:
                 )
                 print_json(result)
             else:
-                print(f"Sent. Resend email id: {email_id}")
+                if email.provider == SMTP_PROVIDER:
+                    print(f"Sent via SMTP. Message-ID: {email_id}")
+                else:
+                    print(f"Sent. Resend email id: {email_id}")
         else:
             if args.json:
                 result = preview_dict(email)
                 result.update({"status": "sent", "email_id": None, "attempts": attempts})
                 print_json(result)
             else:
-                print("Sent. Resend did not return an email id.")
+                if email.provider == SMTP_PROVIDER:
+                    print("Sent via SMTP.")
+                else:
+                    print("Sent. Resend did not return an email id.")
         return 0
     except ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
